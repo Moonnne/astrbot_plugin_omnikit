@@ -25,6 +25,20 @@ PARAMETERS = {
     "f0_ceil": ("基频检测上限（Hz）", 600, 200, 1000),
 }
 NEUTRAL = {**{key: spec[1] for key, spec in PARAMETERS.items()}, "method": "harvest"}
+LEGACY_PRESETS = {
+    "中性": NEUTRAL,
+    "GLaDOS": {
+        **NEUTRAL,
+        "pitch": -1,
+        "variation": 0.65,
+        "smooth_ms": 15,
+        "formant": 1.08,
+        "breath": 0.8,
+        "metal": 0.12,
+        "treble": 2,
+        "speed": 0.98,
+    },
+}
 DEFAULT_PRESET = "GLaDOS_ZH"
 BUILTINS = {
     "NEUTRAL": NEUTRAL,
@@ -176,4 +190,5 @@ def render(source, output, params):
 
 
 if __name__ == "__main__":
+    sys.path[1:1] = sys.argv[4:]
     render(sys.argv[1], sys.argv[2], json.loads(sys.argv[3]))

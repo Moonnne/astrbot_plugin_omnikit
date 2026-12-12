@@ -9,7 +9,7 @@ import wave
 from copy import deepcopy
 from pathlib import Path
 from types import ModuleType, SimpleNamespace
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, Mock
 
 import numpy as np
 import pytest
@@ -41,7 +41,7 @@ async def binding(tmp_path, monkeypatch):
     instances = {"source": source}
     context = SimpleNamespace(get_provider_by_id=instances.get)
     service = AudioService(tmp_path / "data", tmp_path / "temp")
-    access = SimpleNamespace(allowed=AsyncMock(return_value=True))
+    access = SimpleNamespace(allowed=Mock(return_value=True))
     bound = adapter.Binding(context, service, access, True)
     monkeypatch.setattr(adapter.OmniTTS, "binding", bound)
     yield bound, instances
@@ -77,6 +77,20 @@ def test_presets_atomic_shared_and_owned(tmp_path):
     assert not list(presets.root.glob("*.tmp"))
     raw = presets.path("肥鱼广播").read_bytes()
     assert b"\r\n" in raw and b"\n" not in raw.replace(b"\r\n", b"")
+
+
+@pytest.mark.parametrize("name", ["GLaDOS", "中性"])
+async def test_legacy_presets_and_custom_precedence(binding, name):
+    bound, _ = binding
+    post = provider(**{"音频预设": name})
+    await post.initialize()
+    assert post.params["pitch"] == (-1 if name == "GLaDOS" else 0)
+    assert post.params["speed"] == (0.98 if name == "GLaDOS" else 1)
+    disabled = provider(**{"音频预设": name, "启用后处理": "false"})
+    assert await disabled.get_audio("hi") == "upstream.wav"
+    custom = {**NEUTRAL, "pitch": 4}
+    bound.service.presets.save(name, custom, "owner")
+    assert provider(**{"音频预设": name}).params == custom
 
 
 async def test_instance_overrides_and_preset_roundtrip(binding):
@@ -136,6 +150,59 @@ async def test_disable_scope_and_reload_passthrough(binding, monkeypatch):
     replacement = SimpleNamespace(binding=bound)
     monkeypatch.setattr(provider_cls_map[adapter.TYPE], "cls_type", replacement)
     assert await post.get_audio("test") == "effect.wav"
+
+
+async def test_reload_during_synthesis_allows_host_text_fallback(binding):
+    _, instances = binding
+    post = provider()
+    started = asyncio.Event()
+
+    async def synthesize(text):
+        started.set()
+        await asyncio.Event().wait()
+
+    async def reply():
+        try:
+            return await post.get_audio("hi")
+        except RuntimeError:
+            return "text fallback"
+
+    instances["source"].get_audio.side_effect = synthesize
+    caller = asyncio.create_task(reply())
+    await asyncio.wait_for(started.wait(), 2)
+    await post.terminate()
+    assert await caller == "text fallback"
+    assert not caller.cancelling() and not post.jobs
+
+
+@pytest.mark.parametrize("stop", ["provider", "plugin", "caller"])
+async def test_processing_cancellation_preserves_caller(
+    binding, voice, monkeypatch, stop
+):
+    bound, instances = binding
+    instances["source"].get_audio.return_value = str(voice)
+    post = provider()
+    started = asyncio.Event()
+
+    async def wait(*args):
+        started.set()
+        await asyncio.Event().wait()
+
+    monkeypatch.setattr(bound.service, "run", wait)
+    caller = asyncio.create_task(post.get_audio("hi"))
+    await asyncio.wait_for(started.wait(), 2)
+    if stop == "caller":
+        caller.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await caller
+    else:
+        if stop == "provider":
+            await post.terminate()
+        else:
+            await bound.service.close()
+        assert await caller == str(voice)
+        assert not caller.cancelling()
+    assert not post.jobs and not bound.service.tasks
 
 
 async def test_errors_fallback_health_and_cycle_rejection(binding, monkeypatch):
@@ -328,8 +395,13 @@ def voice(tmp_path):
     return path
 
 
-async def test_real_world_pitch_speed_and_source_preservation(tmp_path, ffmpeg, voice):
+async def test_real_world_pitch_speed_and_source_preservation(
+    tmp_path, ffmpeg, voice, monkeypatch
+):
     import pyworld
+
+    # Packaged hosts can add PyWORLD to sys.path without exporting PYTHONPATH.
+    monkeypatch.delenv("PYTHONPATH", raising=False)
 
     service = AudioService(tmp_path / "data", tmp_path / "temp")
     original = voice.read_bytes()

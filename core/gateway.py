@@ -54,9 +54,7 @@ class Gateway:
         )
 
     async def handle(self, event, action: str):
-        if self.closed or not self.cfg.enabled or not await self.api.allowed(event):
-            return
-        if self.closed:
+        if self.closed or not self.cfg.enabled or not self.api.allowed(event):
             return
         if action == "follow" and (
             not self.accepts_follow(event) or self.api.has_command(event)
@@ -125,7 +123,8 @@ class Gateway:
 
     async def error(self, event, message: str):
         try:
-            await self.api.text(event, message)
+            if not self.closed and self.api.allowed(event, fresh=True):
+                await self.api.text(event, message)
         except Exception as exc:
             self.log.warning("OmniKit error delivery failed: %s", type(exc).__name__)
 
@@ -164,8 +163,9 @@ class Gateway:
             if len(self.pending) + len(self.prompts) >= self.cfg.pending_limit:
                 raise UserError("本鲸等图的饭碗满了，稍后再来吧")
             hint = (
-                ""
+                "（请 @机器人 并附图）"
                 if event.get_platform_name() in {"qq_official", "qq_official_webhook"}
+                and event.get_group_id()
                 else ""
             )
             token = object()
@@ -192,7 +192,7 @@ class Gateway:
                 async with self.slots:
                     raw = await self.api.read(pictures[0], self.cfg.max_bytes)
                     output = await self.process(raw, rounds, reverse)
-                    if not self.closed and await self.api.allowed(event):
+                    if not self.closed and self.api.allowed(event, fresh=True):
                         await self.api.picture(event, output)
         finally:
             self.admitted -= 1

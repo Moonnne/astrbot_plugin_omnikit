@@ -5,7 +5,7 @@ import logging
 from dataclasses import replace
 from threading import Event as ThreadEvent
 from types import SimpleNamespace
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, Mock
 
 import pytest
 from test_codecs import png
@@ -46,7 +46,7 @@ class Event:
 def gateway(**settings):
     api = SimpleNamespace(
         key=lambda e: e.key,
-        allowed=AsyncMock(return_value=True),
+        allowed=Mock(return_value=True),
         images=lambda e: e.images,
         arguments=lambda e: e.message_str.partition(" ")[2],
         has_command=lambda e: e.command,

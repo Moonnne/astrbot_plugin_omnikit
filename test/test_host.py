@@ -6,7 +6,7 @@ import sys
 from copy import deepcopy
 from pathlib import Path
 from types import MethodType, ModuleType, SimpleNamespace
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, Mock
 
 import pytest
 from aiocqhttp import Event as CQEvent
@@ -17,9 +17,12 @@ from astrbot.api.platform import (
     MessageType,
     PlatformMetadata,
 )
+from astrbot.core.astrbot_config_mgr import AstrBotConfigManager
 from astrbot.core.config.default import DEFAULT_CONFIG
+from astrbot.core.config.runtime import MessageConfig, current_message_config
 from astrbot.core.pipeline.process_stage.method.star_request import StarRequestSubStage
 from astrbot.core.pipeline.waking_check.stage import WakingCheckStage
+from astrbot.core.platform.astr_message_event import current_message_event
 from astrbot.core.platform.sources.aiocqhttp.aiocqhttp_message_event import (
     AiocqhttpMessageEvent,
 )
@@ -30,13 +33,14 @@ from astrbot.core.platform.sources.qqofficial.qqofficial_message_event import (
     QQOfficialMessageEvent,
 )
 from astrbot.core.platform.sources.qqofficial.qqofficial_platform_adapter import (
+    PatchedC2CMessage,
     PatchedGroupMessage,
     QQOfficialPlatformAdapter,
 )
 from astrbot.core.platform.sources.qqofficial_webhook.qo_webhook_event import (
     QQOfficialWebhookMessageEvent,
 )
-from astrbot.core.star.session_plugin_manager import SessionPluginManager
+from astrbot.core.provider.provider import TTSProvider
 from astrbot.core.star.star import star_map
 from test_codecs import png
 
@@ -62,6 +66,17 @@ def event(text, kind="aiocqhttp", mid="1", images=(), user="100", private=False)
     abm.sender = MessageMember(user_id=user, nickname="Fish")
     abm.message_str, abm.message_id = text, mid
     abm.message = [Plain(text)] + list(images)
+    if kind in {"qq_official", "qq_official_webhook"}:
+        message_class = PatchedC2CMessage if private else PatchedGroupMessage
+        abm.raw_message = message_class(
+            None,
+            mid,
+            {
+                "id": mid,
+                "content": text,
+                "author": {"user_openid": user, "member_openid": user},
+            },
+        )
     meta = PlatformMetadata(name=kind, id=kind, description="test")
     result = CLASSES[kind](text, abm, meta, abm.session_id, SimpleNamespace())
     result.send = AsyncMock()
@@ -69,19 +84,14 @@ def event(text, kind="aiocqhttp", mid="1", images=(), user="100", private=False)
 
 
 @pytest.fixture
-async def plugin(monkeypatch):
+async def plugin():
     cfg = deepcopy(DEFAULT_CONFIG)
     cfg.update(wake_prefix=["/"], admins_id=[], plugin_set=["astrbot_plugin_omnikit"])
     metadata = star_map[main.OmniKit.__module__]
     metadata.name, metadata.activated = "astrbot_plugin_omnikit", True
     context = SimpleNamespace(
-        get_config=lambda *args: cfg,
+        get_config=lambda *, umo: cfg,
         get_platform_inst=lambda *args: SimpleNamespace(appid="stable-app"),
-    )
-    monkeypatch.setattr(
-        SessionPluginManager,
-        "is_plugin_enabled_for_session",
-        AsyncMock(return_value=True),
     )
     instance = main.OmniKit(context)
     yield instance, cfg
@@ -91,7 +101,12 @@ async def plugin(monkeypatch):
 async def dispatch(plugin, cfg, message):
     waking = WakingCheckStage()
     await waking.initialize(
-        SimpleNamespace(astrbot_config=cfg, db_helper=None, astrbot_config_id="test")
+        SimpleNamespace(
+            astrbot_config=cfg,
+            db_helper=None,
+            astrbot_config_id="test",
+            plugin_manager=SimpleNamespace(context=plugin.context),
+        )
     )
     await waking.process(message)
     originals = []
@@ -122,6 +137,8 @@ async def test_real_commands_and_next_image(plugin, kind, private):
     wait = event("/鲸绘解混 3", kind, mid="2", private=private)
     await dispatch(instance, cfg, wait)
     assert "60 秒" in wait.send.call_args.args[0].chain[0].text
+    if not private and kind.startswith("qq_official"):
+        assert "@机器人" in wait.send.call_args.args[0].chain[0].text
     unrelated = event(
         "",
         kind,
@@ -158,10 +175,117 @@ async def test_prefix_plain_chat_and_disabled_session(plugin):
     message = event("!肥鱼嘀咕 我是肥鱼 你好", mid="2")
     await dispatch(instance, cfg, message)
     assert decode(message.send.call_args.args[0].chain[0].text) == "你好"
-    SessionPluginManager.is_plugin_enabled_for_session.return_value = False
+    cfg["disabled_plugins"] = ["astrbot_plugin_omnikit"]
     disabled = event("!鲸绘加混", mid="3")
     await dispatch(instance, cfg, disabled)
     assert not disabled.send.called and not instance.gateway.pending
+
+
+@pytest.mark.parametrize("private", [False, True])
+async def test_session_access_uses_current_config(plugin, private):
+    instance, cfg = plugin
+    message = event("", private=private)
+    allowed = instance.gateway.api.allowed
+    route = message.unified_msg_origin
+    platform = cfg["platform_settings"]
+    platform.update(enable_id_white_list=True, id_whitelist=[" ", f" {route} "])
+    assert allowed(message)
+    platform["id_blacklist"] = [f" {route} " if private else " group "]
+    assert not allowed(message)
+    platform["id_blacklist"] = []
+    platform["id_whitelist"] = ["elsewhere"]
+    assert not allowed(message)
+    message.role = "admin"
+    exemption = "wl_ignore_admin_on_friend" if private else "wl_ignore_admin_on_group"
+    platform[exemption] = True
+    assert allowed(message)
+    platform[exemption] = False
+    assert not allowed(message)
+    message.platform_meta.name = "webchat"
+    assert allowed(message)
+    cfg["plugin_set"] = ["*"]
+    cfg["disabled_plugins"] = ["astrbot_plugin_omnikit"]
+    assert not allowed(message)
+    cfg.update(disabled_plugins=[], plugin_set=["another_plugin"])
+    assert not allowed(message)
+
+
+@pytest.mark.parametrize("disable", [False, True])
+@pytest.mark.parametrize("processing_error", [False, True])
+async def test_image_delivery_with_message_snapshot(
+    plugin, monkeypatch, disable, processing_error
+):
+    instance, cfg = plugin
+    picture = event("/鲸绘加混", images=[Image.fromBytes(png())])
+    route = picture.unified_msg_origin
+    overrides = {}
+    storage = Mock()
+    storage.get.return_value = {"overrides": overrides}
+    router = Mock()
+    router.get_conf_id_for_umop.return_value = None
+    manager = AstrBotConfigManager(cfg, router, storage)
+    manager.abconf_data = {}
+    context = instance.context
+    context.astrbot_config_mgr = manager
+    context.get_config = MethodType(main.Context.get_config, context)
+    pipeline = SimpleNamespace(plugin_manager=SimpleNamespace(context=context))
+    snapshot, paths = manager._create_message_config(route)
+    scope = MessageConfig(route, snapshot, pipeline, paths)
+
+    async def process(*args):
+        if disable:
+            overrides["disabled_plugins"] = ["astrbot_plugin_omnikit"]
+        if processing_error:
+            raise TimeoutError
+        return png()
+
+    monkeypatch.setattr(instance.gateway, "process", process)
+    token = current_message_config.set(scope)
+    try:
+        await dispatch(instance, cfg, picture)
+        assert context.get_config(umo=route) is snapshot
+        assert instance.gateway.api.allowed(picture)
+    finally:
+        current_message_config.reset(token)
+    if disable:
+        picture.send.assert_not_awaited()
+    else:
+        picture.send.assert_awaited_once()
+        component = picture.send.call_args.args[0].chain[0]
+        assert isinstance(component, Plain if processing_error else Image)
+    assert instance.gateway.api.allowed(event("鲸绘", mid="2")) == (not disable)
+
+
+async def test_tts_respects_each_session_on_same_provider(plugin, monkeypatch):
+    instance, cfg = plugin
+    active, muted = event(""), event("", private=True)
+    overrides = {
+        muted.unified_msg_origin: {
+            **cfg,
+            "disabled_plugins": ["astrbot_plugin_omnikit"],
+        }
+    }
+    monkeypatch.setattr(
+        instance.context, "get_config", lambda *, umo: overrides.get(umo, cfg)
+    )
+    source = AsyncMock(spec=TTSProvider)
+    source.get_audio.return_value = "upstream.wav"
+    monkeypatch.setattr(
+        instance.context, "get_provider_by_id", {"source": source}.get, raising=False
+    )
+    process = AsyncMock(return_value="processed.wav")
+    monkeypatch.setattr(instance.tts_binding.service, "process", process)
+    provider = main.OmniTTS({"id": "effect", "上游TTS实例ID": "source"}, {})
+    try:
+        for message, expected in ((muted, "upstream.wav"), (active, "processed.wav")):
+            token = current_message_event.set(message)
+            try:
+                assert await provider.get_audio("hi") == expected
+            finally:
+                current_message_event.reset(token)
+    finally:
+        await provider.terminate()
+    process.assert_awaited_once()
 
 
 async def test_official_attachment_normalization():
@@ -183,7 +307,7 @@ async def test_official_attachment_normalization():
         },
     )
     abm = await QQOfficialPlatformAdapter._parse_from_qqofficial(
-        raw, MessageType.GROUP_MESSAGE, True
+        raw, MessageType.GROUP_MESSAGE
     )
     assert abm.message_str.strip() == "/鲸绘加混 3"
     images = [part for part in abm.message if isinstance(part, Image)]

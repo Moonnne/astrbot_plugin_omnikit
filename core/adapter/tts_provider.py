@@ -114,6 +114,19 @@ class OmniTTS(TTSProvider):
     async def get_audio(self, text: str) -> str:
         return await self.audio(text, strict=False)
 
+    async def _run_job(self, operation):
+        """Keep provider shutdown separate from cancellation of the host reply."""
+        job = asyncio.create_task(operation)
+        self.jobs.add(job)
+        try:
+            return await job
+        except asyncio.CancelledError:
+            if asyncio.current_task().cancelling():
+                raise
+            raise RuntimeError("TTS operation cancelled") from None
+        finally:
+            self.jobs.discard(job)
+
     async def audio(self, text: str, *, strict: bool) -> str:
         """Delegate synthesis and apply the current plugin's audio service.
 
@@ -133,35 +146,35 @@ class OmniTTS(TTSProvider):
             raise ValueError("上游 TTS 不存在、未启用或类型错误")
         if source is self or getattr(source, "omnikit_postprocessor", False):
             raise ValueError("上游不能选择 TTS 后处理提供商，避免循环或重复处理")
-        task = asyncio.current_task()
-        self.jobs.add(task)
+        original = await self._run_job(source.get_audio(text))
+        if (
+            self.closed
+            or not self.effect_enabled
+            or binding is None
+            or not binding.enabled
+        ):
+            return original
         try:
-            original = await source.get_audio(text)
-            if not self.effect_enabled or binding is None or not binding.enabled:
+            event = current_message_event.get()
+            if event is not None and not binding.adapter.allowed(event):
                 return original
-            try:
-                event = current_message_event.get()
-                if event is not None and not await binding.adapter.allowed(event):
-                    return original
-                return await binding.service.process(
+            return await self._run_job(
+                binding.service.process(
                     original,
                     self.params,
                     ffmpeg=self.ffmpeg,
                     max_seconds=self.max_seconds,
                     timeout=self.timeout,
                 )
-            except Exception as exc:
-                if strict:
-                    raise RuntimeError(
-                        f"TTS 后处理失败：{type(exc).__name__}"
-                    ) from None
-                logger.warning(
-                    "OmniKit TTS processing failed (%s); using upstream audio",
-                    type(exc).__name__,
-                )
-                return original
-        finally:
-            self.jobs.discard(task)
+            )
+        except Exception as exc:
+            if strict:
+                raise RuntimeError(f"TTS 后处理失败：{type(exc).__name__}") from None
+            logger.warning(
+                "OmniKit TTS processing failed (%s); using upstream audio",
+                type(exc).__name__,
+            )
+            return original
 
     async def test(self):
         output = await self.audio("hi", strict=True)
@@ -172,7 +185,8 @@ class OmniTTS(TTSProvider):
         self.closed = True
         jobs = tuple(self.jobs)
         for job in jobs:
-            job.cancel()
+            if not job.cancelling():
+                job.cancel()
         if jobs:
             await asyncio.gather(*jobs, return_exceptions=True)
 

@@ -2,6 +2,7 @@
 
 import asyncio
 import hashlib
+import importlib.util
 import json
 import os
 import subprocess
@@ -11,7 +12,7 @@ import uuid
 import wave
 from pathlib import Path
 
-from .audio import BUILTINS, validate_params
+from .audio import BUILTINS, LEGACY_PRESETS, validate_params
 
 
 class Presets:
@@ -35,6 +36,8 @@ class Presets:
         path = self.path(name)
         if name in BUILTINS:
             return dict(BUILTINS[name])
+        if name in LEGACY_PRESETS and not path.exists():
+            return dict(LEGACY_PRESETS[name])
         if not path.is_file() or path.stat().st_size > 16384:
             raise ValueError(f"预设不存在或文件过大：{name}")
         data = json.loads(path.read_text(encoding="utf-8"))
@@ -194,6 +197,13 @@ class AudioService:
                         duration = reader.getnframes() / reader.getframerate()
                     if not 0.1 <= duration <= max_seconds:
                         raise ValueError("Upstream audio exceeds duration limit")
+                    # The host can load plugin dependencies from a runtime-only path.
+                    package_dirs = []
+                    for name in ("numpy", "pyworld"):
+                        spec = importlib.util.find_spec(name)
+                        if spec is None or not spec.origin:
+                            raise ModuleNotFoundError(name)
+                        package_dirs.append(Path(spec.origin).resolve().parents[1])
                     await self.run(
                         sys.executable,
                         "-B",
@@ -201,6 +211,7 @@ class AudioService:
                         decoded,
                         rendered,
                         json.dumps(params),
+                        *dict.fromkeys(package_dirs),
                     )
                     filters = (
                         f"atempo={params['speed']},bass=g={params['bass']},"
@@ -239,6 +250,7 @@ class AudioService:
         self.closed = True
         tasks = tuple(self.tasks)
         for task in tasks:
-            task.cancel()
+            if not task.cancelling():
+                task.cancel()
         if tasks:
             await asyncio.gather(*tasks, return_exceptions=True)

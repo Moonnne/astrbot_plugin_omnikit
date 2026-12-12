@@ -2,6 +2,7 @@
 
 import asyncio
 import base64
+from contextvars import Context
 from pathlib import Path
 from urllib.parse import urlparse
 from urllib.request import url2pathname
@@ -10,10 +11,10 @@ from weakref import WeakSet
 import aiohttp
 from astrbot.api.event import filter
 from astrbot.api.message_components import Image
+from astrbot.api.platform import MessageType
 from astrbot.core.star.filter.command import CommandFilter
 from astrbot.core.star.filter.command_group import CommandGroupFilter
 from astrbot.core.star.filter.regex import RegexFilter
-from astrbot.core.star.session_plugin_manager import SessionPluginManager
 
 from ..errors import UserError
 
@@ -45,25 +46,40 @@ class Adapter:
             str(event.get_sender_id()),
         )
 
-    async def allowed(self, event) -> bool:
+    def allowed(self, event, *, fresh: bool = False) -> bool:
         if str(event.get_sender_id()) == str(event.get_self_id()):
             return False
-        cfg = self.context.get_config(event.unified_msg_origin)
+        route = event.unified_msg_origin
+        # Resolve delivery permissions outside the message's configuration snapshot.
+        cfg = (
+            Context().run(self.context.get_config, umo=route)
+            if fresh
+            else self.context.get_config(umo=route)
+        )
         selected = cfg.get("plugin_set", ["*"])
-        if selected != ["*"] and PLUGIN not in selected:
+        if PLUGIN in cfg.get("disabled_plugins", []) or (
+            "*" not in selected and PLUGIN not in selected
+        ):
             return False
         platform = cfg.get("platform_settings", {})
-        whitelist = set(map(str, platform.get("id_whitelist", [])))
-        if platform.get("enable_id_white_list") and whitelist:
-            candidates = {
-                str(event.unified_msg_origin),
-                str(event.get_group_id() or event.get_sender_id()),
-            }
-            if not candidates & whitelist:
-                return False
-        return await SessionPluginManager.is_plugin_enabled_for_session(
-            event.unified_msg_origin, PLUGIN
-        )
+        ids = {route, str(event.get_group_id() or "").strip()} - {""}
+        if any(str(item).strip() in ids for item in platform.get("id_blacklist") or []):
+            return False
+        if (
+            not platform.get("enable_id_white_list")
+            or event.get_platform_name() == "webchat"
+        ):
+            return True
+        exemptions = {
+            MessageType.FRIEND_MESSAGE: "wl_ignore_admin_on_friend",
+            MessageType.GROUP_MESSAGE: "wl_ignore_admin_on_group",
+        }
+        if event.is_admin() and platform.get(exemptions.get(event.get_message_type())):
+            return True
+        whitelist = {
+            str(item).strip() for item in platform.get("id_whitelist") or []
+        } - {""}
+        return not whitelist or bool(ids & whitelist)
 
     @staticmethod
     def images(event) -> list:
